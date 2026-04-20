@@ -31,13 +31,23 @@ CURRENT_TRANSPORT = "unix" if USE_UNIX else "tcp"
 INTERNAL = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "about:")
 
 
+def _metadata_dir():
+    if os.name == "nt":
+        return TMPDIR
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        return Path(xdg_runtime) / "browser-harness"
+    return Path.home() / ".cache" / "browser-harness"
+
+
 def _paths(transport=None):
     transport = transport or CURRENT_TRANSPORT
+    meta = _metadata_dir()
     if transport == "unix":
         base = UNIX_DIR / f"bu-{NAME}"
         return str(base) + ".sock", None
     if transport == "tcp":
-        base = TMPDIR / f"bu-{NAME}.tcp"
+        base = meta / f"bu-{NAME}.tcp"
         return None, Path(str(base) + ".port")
     raise RuntimeError(f"unsupported transport {transport!r}")
 

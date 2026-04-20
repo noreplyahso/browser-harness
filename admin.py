@@ -34,6 +34,15 @@ USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_U
 CURRENT_TRANSPORT = "unix" if USE_UNIX else "tcp"
 
 
+def _metadata_dir():
+    if os.name == "nt":
+        return TMPDIR
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        return Path(xdg_runtime) / "browser-harness"
+    return Path.home() / ".cache" / "browser-harness"
+
+
 def _supported_transports():
     if hasattr(socket, "AF_UNIX"):
         return ("unix", "tcp")
@@ -43,11 +52,12 @@ def _supported_transports():
 def _paths(name=None, transport=None):
     transport = transport or CURRENT_TRANSPORT
     n = name or NAME
+    meta = _metadata_dir()
     if transport == "unix":
         base = UNIX_DIR / f"bu-{n}"
-        return str(base) + ".sock", str(base) + ".pid", None, str(base) + ".log"
+        return str(base) + ".sock", str(meta / f"bu-{n}.unix.pid"), None, str(meta / f"bu-{n}.unix.log")
     if transport == "tcp":
-        base = TMPDIR / f"bu-{n}.tcp"
+        base = meta / f"bu-{n}.tcp"
         return None, str(base) + ".pid", str(base) + ".port", str(base) + ".log"
     raise RuntimeError(f"unsupported transport {transport!r}")
 
