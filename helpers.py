@@ -1,5 +1,5 @@
 """Browser control via CDP. Read, edit, extend -- this file is yours."""
-import base64, json, os, socket, time, urllib.request
+import base64, json, os, socket, tempfile, time, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -19,13 +19,34 @@ def _load_env():
 _load_env()
 
 NAME = os.environ.get("BU_NAME", "default")
-SOCK = f"/tmp/bu-{NAME}.sock"
+TMPDIR = Path(tempfile.gettempdir())
+SOCK = str(TMPDIR / f"bu-{NAME}.sock")
+PORT = TMPDIR / f"bu-{NAME}.port"
+TRANSPORT = os.environ.get("BU_DAEMON_TRANSPORT", "auto").strip().lower()
+if TRANSPORT not in {"auto", "unix", "tcp"}:
+    raise RuntimeError(f"unsupported BU_DAEMON_TRANSPORT={TRANSPORT!r}; expected auto, unix, or tcp")
+if TRANSPORT == "unix" and not hasattr(socket, "AF_UNIX"):
+    raise RuntimeError("BU_DAEMON_TRANSPORT=unix requires AF_UNIX support")
+USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_UNIX"))
 INTERNAL = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "about:")
 
 
+def _connect():
+    if USE_UNIX:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCK)
+        return s
+    try:
+        port = int(PORT.read_text().strip())
+    except (FileNotFoundError, ValueError) as e:
+        raise RuntimeError(f"daemon port file missing or invalid: {PORT}") from e
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect(("127.0.0.1", port))
+    return s
+
+
 def _send(req):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(SOCK)
+    s = _connect()
     s.sendall((json.dumps(req) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
@@ -98,7 +119,9 @@ def scroll(x, y, dy=-300, dx=0):
 
 
 # --- visual ---
-def screenshot(path="/tmp/shot.png", full=False):
+def screenshot(path=None, full=False):
+    if path is None:
+        path = str(TMPDIR / "shot.png")
     r = cdp("Page.captureScreenshot", format="png", captureBeyondViewport=full)
     open(path, "wb").write(base64.b64decode(r["data"]))
     return path

@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -22,26 +23,49 @@ _load_env()
 
 NAME = os.environ.get("BU_NAME", "default")
 BU_API = "https://api.browser-use.com/api/v3"
+TMPDIR = Path(tempfile.gettempdir())
+TRANSPORT = os.environ.get("BU_DAEMON_TRANSPORT", "auto").strip().lower()
+if TRANSPORT not in {"auto", "unix", "tcp"}:
+    raise RuntimeError(f"unsupported BU_DAEMON_TRANSPORT={TRANSPORT!r}; expected auto, unix, or tcp")
+if TRANSPORT == "unix" and not hasattr(socket, "AF_UNIX"):
+    raise RuntimeError("BU_DAEMON_TRANSPORT=unix requires AF_UNIX support")
+USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_UNIX"))
 
 
 def _paths(name):
     n = name or NAME
-    return f"/tmp/bu-{n}.sock", f"/tmp/bu-{n}.pid"
+    base = TMPDIR / f"bu-{n}"
+    return str(base.with_suffix(".sock")), str(base.with_suffix(".pid")), str(base.with_suffix(".port")), str(base.with_suffix(".log"))
 
 
 def _log_tail(name):
-    p = f"/tmp/bu-{name or NAME}.log"
+    p = _paths(name)[3]
     try:
         return Path(p).read_text().strip().splitlines()[-1]
     except (FileNotFoundError, IndexError):
         return None
 
 
+def _connect(name=None, timeout=1):
+    sock, _, port_path, _ = _paths(name)
+    if USE_UNIX:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(sock)
+        return s
+    try:
+        port = int(Path(port_path).read_text().strip())
+    except (FileNotFoundError, ValueError):
+        raise FileNotFoundError(port_path)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(("127.0.0.1", port))
+    return s
+
+
 def daemon_alive(name=None):
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1)
-        s.connect(_paths(name)[0])
+        s = _connect(name)
         s.close()
         return True
     except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
@@ -71,7 +95,7 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             break
         time.sleep(0.2)
     msg = _log_tail(name)
-    raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check /tmp/bu-{name or NAME}.log")
+    raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {_paths(name)[3]}")
 
 
 def stop_remote_daemon(name="remote"):
@@ -96,11 +120,9 @@ def restart_daemon(name=None):
     ensure_daemon(). The function itself only stops."""
     import signal
 
-    sock, pid_path = _paths(name)
+    sock, pid_path, port_path, _ = _paths(name)
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(sock)
+        s = _connect(name, timeout=5)
         s.sendall(b'{"meta":"shutdown"}\n')
         s.recv(1024)
         s.close()
@@ -122,7 +144,7 @@ def restart_daemon(name=None):
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-    for f in (sock, pid_path):
+    for f in (sock, pid_path, port_path):
         try:
             os.unlink(f)
         except FileNotFoundError:
