@@ -20,26 +20,38 @@ _load_env()
 
 NAME = os.environ.get("BU_NAME", "default")
 TMPDIR = Path(tempfile.gettempdir())
-SOCK = str(TMPDIR / f"bu-{NAME}.sock")
-PORT = TMPDIR / f"bu-{NAME}.port"
+UNIX_DIR = Path("/tmp")
 TRANSPORT = os.environ.get("BU_DAEMON_TRANSPORT", "auto").strip().lower()
 if TRANSPORT not in {"auto", "unix", "tcp"}:
     raise RuntimeError(f"unsupported BU_DAEMON_TRANSPORT={TRANSPORT!r}; expected auto, unix, or tcp")
 if TRANSPORT == "unix" and not hasattr(socket, "AF_UNIX"):
     raise RuntimeError("BU_DAEMON_TRANSPORT=unix requires AF_UNIX support")
 USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_UNIX"))
+CURRENT_TRANSPORT = "unix" if USE_UNIX else "tcp"
 INTERNAL = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "about:")
 
 
+def _paths(transport=None):
+    transport = transport or CURRENT_TRANSPORT
+    if transport == "unix":
+        base = UNIX_DIR / f"bu-{NAME}"
+        return str(base) + ".sock", None
+    if transport == "tcp":
+        base = TMPDIR / f"bu-{NAME}.tcp"
+        return None, Path(str(base) + ".port")
+    raise RuntimeError(f"unsupported transport {transport!r}")
+
+
 def _connect():
-    if USE_UNIX:
+    sock, port_path = _paths()
+    if CURRENT_TRANSPORT == "unix":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(SOCK)
+        s.connect(sock)
         return s
     try:
-        port = int(PORT.read_text().strip())
-    except (FileNotFoundError, ValueError) as e:
-        raise RuntimeError(f"daemon port file missing or invalid: {PORT}") from e
+        port = int(port_path.read_text().strip())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"daemon port file missing or invalid: {port_path}") from e
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.connect(("127.0.0.1", port))
     return s

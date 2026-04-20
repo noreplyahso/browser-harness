@@ -46,9 +46,9 @@ Keep the existing Unix socket relay as the default path on macOS / Linux. If you
 
 ```powershell
 $env:BU_DAEMON_TRANSPORT = "tcp"
-browser-harness <<'PY'
+@'
 print(page_info())
-PY
+'@ | browser-harness
 ```
 
 `BU_DAEMON_TRANSPORT=auto` preserves the Unix path where `AF_UNIX` exists and falls back to TCP only where it does not.
@@ -170,7 +170,7 @@ Chrome / Browser Use cloud -> CDP WS -> daemon.py -> /tmp/bu-<NAME>.sock -> run.
 - `BU_NAME` namespaces socket, pid, and log files.
 - `BU_CDP_WS` overrides local Chrome discovery for remote browsers.
 - `BU_BROWSER_ID` + `BROWSER_USE_API_KEY` lets the daemon stop a Browser Use cloud browser on shutdown.
-- Optional Windows-native transport: set `BU_DAEMON_TRANSPORT=tcp` to use a localhost relay plus `%TEMP%\\bu-<NAME>.{port,pid,log}` instead of the Unix socket path. No WSL required.
+- Optional Windows-native transport: set `BU_DAEMON_TRANSPORT=tcp` to use a localhost relay plus `%TEMP%\\bu-<NAME>.tcp.{port,pid,log}` instead of the Unix socket path. No WSL required.
 
 ## Gotchas (field-tested)
 
