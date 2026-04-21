@@ -26,6 +26,10 @@ Helpers are pre-imported. The daemon auto-starts and connects to the running bro
 
 
 def main():
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     if len(sys.argv) > 1 and sys.argv[1] in {"-h", "--help"}:
         print(HELP)
         return

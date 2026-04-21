@@ -1,5 +1,5 @@
 """Browser control via CDP. Read, edit, extend -- this file is yours."""
-import base64, json, os, socket, time, urllib.request
+import base64, json, os, socket, tempfile, time, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -19,13 +19,56 @@ def _load_env():
 _load_env()
 
 NAME = os.environ.get("BU_NAME", "default")
-SOCK = f"/tmp/bu-{NAME}.sock"
+TMPDIR = Path(tempfile.gettempdir())
+UNIX_DIR = Path("/tmp")
+TRANSPORT = os.environ.get("BU_DAEMON_TRANSPORT", "auto").strip().lower()
+if TRANSPORT not in {"auto", "unix", "tcp"}:
+    raise RuntimeError(f"unsupported BU_DAEMON_TRANSPORT={TRANSPORT!r}; expected auto, unix, or tcp")
+if TRANSPORT == "unix" and not hasattr(socket, "AF_UNIX"):
+    raise RuntimeError("BU_DAEMON_TRANSPORT=unix requires AF_UNIX support")
+USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_UNIX"))
+CURRENT_TRANSPORT = "unix" if USE_UNIX else "tcp"
 INTERNAL = ("chrome://", "chrome-untrusted://", "devtools://", "chrome-extension://", "about:")
 
 
+def _metadata_dir():
+    if os.name == "nt":
+        return TMPDIR
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        return Path(xdg_runtime) / "browser-harness"
+    return Path.home() / ".cache" / "browser-harness"
+
+
+def _paths(transport=None):
+    transport = transport or CURRENT_TRANSPORT
+    meta = _metadata_dir()
+    if transport == "unix":
+        base = UNIX_DIR / f"bu-{NAME}"
+        return str(base) + ".sock", None
+    if transport == "tcp":
+        base = meta / f"bu-{NAME}.tcp"
+        return None, Path(str(base) + ".port")
+    raise RuntimeError(f"unsupported transport {transport!r}")
+
+
+def _connect():
+    sock, port_path = _paths()
+    if CURRENT_TRANSPORT == "unix":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock)
+        return s
+    try:
+        port = int(port_path.read_text().strip())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"daemon port file missing or invalid: {port_path}") from e
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect(("127.0.0.1", port))
+    return s
+
+
 def _send(req):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(SOCK)
+    s = _connect()
     s.sendall((json.dumps(req) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
@@ -98,7 +141,9 @@ def scroll(x, y, dy=-300, dx=0):
 
 
 # --- visual ---
-def screenshot(path="/tmp/shot.png", full=False):
+def screenshot(path=None, full=False):
+    if path is None:
+        path = str(TMPDIR / "shot.png")
     r = cdp("Page.captureScreenshot", format="png", captureBeyondViewport=full)
     open(path, "wb").write(base64.b64decode(r["data"]))
     return path

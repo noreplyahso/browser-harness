@@ -40,6 +40,19 @@ PY
 
 `run.py` calls `ensure_daemon()` before `exec` — you never start/stop manually unless you want to.
 
+### Optional Windows-native daemon transport
+
+Keep the existing Unix socket relay as the default path on macOS / Linux. If you want a Windows-native local relay, set `BU_DAEMON_TRANSPORT=tcp` before invoking `browser-harness`.
+
+```powershell
+$env:BU_DAEMON_TRANSPORT = "tcp"
+@'
+print(page_info())
+'@ | browser-harness
+```
+
+`BU_DAEMON_TRANSPORT=auto` preserves the Unix path where `AF_UNIX` exists and falls back to TCP only where it does not.
+
 ### Remote browsers
 
 Use remote for **parallel sub-agents** (each gets its own isolated browser via a distinct `BU_NAME`) or on a headless server. `BROWSER_USE_API_KEY` must be set. `start_remote_daemon`, `list_cloud_profiles`, `list_local_profiles`, `sync_local_profile` are pre-imported.
@@ -157,10 +170,12 @@ Chrome / Browser Use cloud -> CDP WS -> daemon.py -> /tmp/bu-<NAME>.sock -> run.
 - `BU_NAME` namespaces socket, pid, and log files.
 - `BU_CDP_WS` overrides local Chrome discovery for remote browsers.
 - `BU_BROWSER_ID` + `BROWSER_USE_API_KEY` lets the daemon stop a Browser Use cloud browser on shutdown.
+- Optional Windows-native transport: set `BU_DAEMON_TRANSPORT=tcp` to use a localhost relay plus `%TEMP%\\bu-<NAME>.tcp.{port,pid,log}` instead of the Unix socket path. No WSL required.
 
 ## Gotchas (field-tested)
 
 - **Chrome 144+ `chrome://inspect/#remote-debugging` does NOT serve `/json/version`.** Read `DevToolsActivePort` instead.
+- **Native Windows attach does not require WSL.** Keep the original Unix socket relay on macOS / Linux and use `BU_DAEMON_TRANSPORT=tcp` only when you want the Windows-local relay.
 - **Try attaching before asking for setup.** If `uv run browser-harness` already works, skip the remote-debugging instructions entirely. Decide what to escalate from the harness's error message, not from whether Chrome is visibly running.
 - **The remote-debugging checkbox is per-profile sticky in Chrome.** Once ticked on a profile, every future Chrome launch auto-enables CDP — only navigate to `chrome://inspect/#remote-debugging` when `DevToolsActivePort` is genuinely missing on a fresh profile.
 - **The first connect may block on Chrome's Allow dialog.** If setup hangs, explicitly tell the user to click `Allow` in Chrome if it appears, then keep polling for up to 30 seconds instead of treating follow-on errors as a new failure.

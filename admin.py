@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -22,36 +23,98 @@ _load_env()
 
 NAME = os.environ.get("BU_NAME", "default")
 BU_API = "https://api.browser-use.com/api/v3"
+TMPDIR = Path(tempfile.gettempdir())
+UNIX_DIR = Path("/tmp")
+TRANSPORT = os.environ.get("BU_DAEMON_TRANSPORT", "auto").strip().lower()
+if TRANSPORT not in {"auto", "unix", "tcp"}:
+    raise RuntimeError(f"unsupported BU_DAEMON_TRANSPORT={TRANSPORT!r}; expected auto, unix, or tcp")
+if TRANSPORT == "unix" and not hasattr(socket, "AF_UNIX"):
+    raise RuntimeError("BU_DAEMON_TRANSPORT=unix requires AF_UNIX support")
+USE_UNIX = TRANSPORT == "unix" or (TRANSPORT == "auto" and hasattr(socket, "AF_UNIX"))
+CURRENT_TRANSPORT = "unix" if USE_UNIX else "tcp"
 
 
-def _paths(name):
+def _metadata_dir():
+    if os.name == "nt":
+        return TMPDIR
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        return Path(xdg_runtime) / "browser-harness"
+    return Path.home() / ".cache" / "browser-harness"
+
+
+def _supported_transports():
+    if hasattr(socket, "AF_UNIX"):
+        return ("unix", "tcp")
+    return ("tcp",)
+
+
+def _paths(name=None, transport=None):
+    transport = transport or CURRENT_TRANSPORT
     n = name or NAME
-    return f"/tmp/bu-{n}.sock", f"/tmp/bu-{n}.pid"
+    meta = _metadata_dir()
+    if transport == "unix":
+        base = UNIX_DIR / f"bu-{n}"
+        return str(base) + ".sock", str(meta / f"bu-{n}.unix.pid"), None, str(meta / f"bu-{n}.unix.log")
+    if transport == "tcp":
+        base = meta / f"bu-{n}.tcp"
+        return None, str(base) + ".pid", str(base) + ".port", str(base) + ".log"
+    raise RuntimeError(f"unsupported transport {transport!r}")
 
 
 def _log_tail(name):
-    p = f"/tmp/bu-{name or NAME}.log"
+    p = _paths(name, CURRENT_TRANSPORT)[3]
     try:
         return Path(p).read_text().strip().splitlines()[-1]
-    except (FileNotFoundError, IndexError):
+    except (OSError, IndexError):
         return None
 
 
-def daemon_alive(name=None):
-    try:
+def _connect(name=None, transport=None, timeout=1):
+    transport = transport or CURRENT_TRANSPORT
+    sock, _, port_path, _ = _paths(name, transport)
+    if transport == "unix":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1)
-        s.connect(_paths(name)[0])
+        s.settimeout(timeout)
+        s.connect(sock)
+        return s
+    try:
+        port = int(Path(port_path).read_text().strip())
+    except (OSError, ValueError):
+        raise FileNotFoundError(port_path)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(("127.0.0.1", port))
+    return s
+
+
+def _transport_alive(name=None, transport=None):
+    try:
+        s = _connect(name, transport=transport)
         s.close()
         return True
-    except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
+    except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError):
         return False
+
+
+def _live_transports(name=None):
+    return [transport for transport in _supported_transports() if _transport_alive(name, transport=transport)]
+
+
+def daemon_alive(name=None):
+    return _transport_alive(name, transport=CURRENT_TRANSPORT)
 
 
 def ensure_daemon(wait=60.0, name=None, env=None):
     """Idempotent. `env` is merged into the child process env."""
-    if daemon_alive(name):
+    live = _live_transports(name)
+    if CURRENT_TRANSPORT in live:
         return
+    if live:
+        raise RuntimeError(
+            f"daemon {name or NAME} already running on {', '.join(live)} transport(s) -- "
+            f"restart_daemon({name or NAME!r}) first, choose a distinct BU_NAME, or align BU_DAEMON_TRANSPORT"
+        )
     import subprocess
 
     e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
@@ -71,7 +134,7 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             break
         time.sleep(0.2)
     msg = _log_tail(name)
-    raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check /tmp/bu-{name or NAME}.log")
+    raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {_paths(name)[3]}")
 
 
 def stop_remote_daemon(name="remote"):
@@ -96,37 +159,38 @@ def restart_daemon(name=None):
     ensure_daemon(). The function itself only stops."""
     import signal
 
-    sock, pid_path = _paths(name)
-    try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(sock)
-        s.sendall(b'{"meta":"shutdown"}\n')
-        s.recv(1024)
-        s.close()
-    except Exception:
-        pass
-    try:
-        pid = int(open(pid_path).read())
-    except (FileNotFoundError, ValueError):
-        pid = None
-    if pid:
-        for _ in range(75):
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.2)
-            except ProcessLookupError:
-                break
-        else:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-    for f in (sock, pid_path):
+    for transport in _supported_transports():
+        sock, pid_path, port_path, _ = _paths(name, transport)
         try:
-            os.unlink(f)
-        except FileNotFoundError:
+            s = _connect(name, transport=transport, timeout=5)
+            s.sendall(b'{"meta":"shutdown"}\n')
+            s.recv(1024)
+            s.close()
+        except Exception:
             pass
+        try:
+            pid = int(Path(pid_path).read_text().strip())
+        except (OSError, ValueError):
+            pid = None
+        if pid:
+            for _ in range(75):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.2)
+                except ProcessLookupError:
+                    break
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for f in (sock, pid_path, port_path):
+            if not f:
+                continue
+            try:
+                os.unlink(f)
+            except FileNotFoundError:
+                pass
 
 
 def _browser_use(path, method, body=None):
@@ -225,8 +289,11 @@ def start_remote_daemon(name="remote", profileName=None, **create_kwargs):
 
     Returns the full browser dict including `liveUrl`. Prints the liveUrl and
     auto-opens it locally when a GUI is detected, so the user can watch along."""
-    if daemon_alive(name):
-        raise RuntimeError(f"daemon {name!r} already alive -- restart_daemon({name!r}) first")
+    live = _live_transports(name)
+    if live:
+        raise RuntimeError(
+            f"daemon {name!r} already alive on {', '.join(live)} transport(s) -- restart_daemon({name!r}) first"
+        )
     if profileName:
         if "profileId" in create_kwargs:
             raise RuntimeError("pass profileName OR profileId, not both")
