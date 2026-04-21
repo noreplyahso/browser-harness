@@ -1,7 +1,9 @@
+import subprocess
 import sys
 
 from admin import (
     ensure_daemon,
+    launch_chrome,
     list_cloud_profiles,
     list_local_profiles,
     restart_daemon,
@@ -10,6 +12,7 @@ from admin import (
     sync_local_profile,
 )
 from helpers import *
+from launch import get_default_user_data_dir
 
 HELP = """Browser Harness
 
@@ -25,6 +28,24 @@ Helpers are pre-imported. The daemon auto-starts and connects to the running bro
 """
 
 
+def _chrome_is_running():
+    """Return True if any Chrome/Chromium main process is alive."""
+    for name in ("chrome", "chromium", "chromium-browser"):
+        try:
+            subprocess.run(
+                ["pgrep", "-x", name], check=True, capture_output=True
+            )
+            return True
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pass
+    return False
+
+
+def _chrome_has_cdp():
+    """Return True if DevToolsActivePort exists in the default profile."""
+    return (get_default_user_data_dir() / "DevToolsActivePort").exists()
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in {"-h", "--help"}:
         print(HELP)
@@ -36,7 +57,28 @@ def main():
             "  print(page_info())\n"
             "  PY"
         )
-    ensure_daemon()
+    try:
+        ensure_daemon()
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "devtoolsactiveport" in msg or "remote debugging" in msg:
+            if _chrome_is_running() and not _chrome_has_cdp():
+                sys.exit(
+                    "Chrome is already running without remote debugging.\n"
+                    "Close Chrome and retry so browser-harness can launch it "
+                    "with the right flags automatically."
+                )
+            if not _chrome_is_running():
+                info = launch_chrome()
+                print(
+                    f"Auto-launched Chrome with CDP on port {info['port']}",
+                    file=sys.stderr,
+                )
+                ensure_daemon()
+            else:
+                raise
+        else:
+            raise
     exec(sys.stdin.read())
 
 
